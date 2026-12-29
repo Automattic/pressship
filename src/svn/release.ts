@@ -158,9 +158,49 @@ export async function assertReleaseVersionIsNew(version: string, svnDir: string)
     return;
   }
 
+  if ((await getUncommittedLocalTagState(version, svnDir)) !== null) {
+    return;
+  }
+
   throw new Error(
     `No version change detected. Version ${version} already exists in WordPress.org SVN, so it cannot be published again. Bump the plugin version with \`pressship version patch\` or pass --version before publishing.`
   );
+}
+
+async function getUncommittedLocalTagState(
+  version: string,
+  svnDir: string
+): Promise<"added" | "unversioned" | null> {
+  if (!pathExists(path.join(svnDir, ".svn"))) {
+    return null;
+  }
+
+  const tagRelative = path.posix.join("tags", version);
+  const result = await execa("svn", ["status", "--depth", "empty", tagRelative], {
+    cwd: svnDir,
+    reject: false,
+    stdout: "pipe",
+    stderr: "pipe"
+  }).catch(() => undefined);
+
+  if (!result || result.exitCode !== 0) {
+    return null;
+  }
+
+  const statusLine = (result.stdout ?? "")
+    .split(/\r?\n/)
+    .find((line) => line.trim().length > 0);
+  if (!statusLine) {
+    return null;
+  }
+
+  if (statusLine.startsWith("A")) {
+    return "added";
+  }
+  if (statusLine.startsWith("?")) {
+    return "unversioned";
+  }
+  return null;
 }
 
 async function verifyRelease(
@@ -214,7 +254,7 @@ async function syncTrunk(pluginRoot: string, trunkDir: string, files: string[]):
 async function syncAssets(pluginRoot: string, assetsDir: string): Promise<string[]> {
   const sourceAssetsDir = path.join(pluginRoot, ".wordpress-org");
   if (!pathExists(sourceAssetsDir)) {
-    return [];
+    return pathExists(assetsDir) ? listDirectoryFiles(assetsDir, "assets") : [];
   }
 
   await ui.task("Syncing WordPress.org assets", async () => {
@@ -298,6 +338,9 @@ async function listDirectoryFiles(directory: string, baseRelative: string): Prom
   const entries = await readdir(directory, { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
+    if (entry.name === ".svn") {
+      continue;
+    }
     const absolute = path.join(directory, entry.name);
     const relative = path.posix.join(baseRelative, entry.name);
     if (entry.isDirectory()) {
@@ -328,9 +371,16 @@ function filterIgnoredUntrackedSvnStatus(status: string, includedSvnFiles: Set<s
 async function createTag(version: string, svnDir: string): Promise<void> {
   const tagPath = path.join(svnDir, "tags", version);
   if (pathExists(tagPath)) {
-    throw new Error(
-      `No version change detected. Version ${version} already exists in WordPress.org SVN, so it cannot be published again. Bump the plugin version with \`pressship version patch\` or pass --version before publishing.`
-    );
+    const uncommittedState = await getUncommittedLocalTagState(version, svnDir);
+    if (uncommittedState === null) {
+      throw new Error(
+        `No version change detected. Version ${version} already exists in WordPress.org SVN, so it cannot be published again. Bump the plugin version with \`pressship version patch\` or pass --version before publishing.`
+      );
+    }
+    if (uncommittedState === "added") {
+      await runSvn(["revert", "-R", `tags/${version}`], svnDir);
+    }
+    await rm(tagPath, { recursive: true, force: true });
   }
   await mkdir(path.dirname(tagPath), { recursive: true });
   await runSvn(["copy", "trunk", `tags/${version}`], svnDir);
