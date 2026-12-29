@@ -135,6 +135,72 @@ describe("SVN release verification", () => {
     expect(svnCalls.some((args) => args[0] === "add" && args.includes("trunk/ignored.php"))).toBe(false);
     expect(svnCalls.some((args) => args[0] === "commit")).toBe(false);
   });
+
+  it("adds existing sibling assets before setting MIME types when releasing from an SVN checkout root", async () => {
+    const svnDir = path.join(await mkdtemp(path.join(tmpdir(), "pressship-svn-release-")), "example-plugin");
+    await mkdir(path.join(svnDir, ".svn"), { recursive: true });
+    const trunkDir = path.join(svnDir, "trunk");
+    await mkdir(trunkDir, { recursive: true });
+    await writeSamplePluginFiles(trunkDir);
+    await mkdir(path.join(svnDir, "assets"), { recursive: true });
+    await writeFile(path.join(svnDir, "assets", "banner-1544x500.png"), "banner");
+
+    await release(svnDir, { verify: false, yes: true });
+
+    const svnCalls = mocks.execa.mock.calls.map(([, args]) => args as string[]);
+    const addIndex = svnCalls.findIndex((args) => args[0] === "add" && args.includes("assets/banner-1544x500.png"));
+    const propsetIndex = svnCalls.findIndex(
+      (args) => args[0] === "propset" && args.includes("assets/banner-1544x500.png")
+    );
+    expect(addIndex).toBeGreaterThanOrEqual(0);
+    expect(propsetIndex).toBeGreaterThan(addIndex);
+  });
+
+  it("retries a release when the local tag directory is only scheduled for addition in SVN", async () => {
+    const svnDir = path.join(await mkdtemp(path.join(tmpdir(), "pressship-svn-release-")), "example-plugin");
+    await mkdir(path.join(svnDir, ".svn"), { recursive: true });
+    const trunkDir = path.join(svnDir, "trunk");
+    await mkdir(trunkDir, { recursive: true });
+    await writeSamplePluginFiles(trunkDir);
+    await mkdir(path.join(svnDir, "tags", "1.2.3"), { recursive: true });
+
+    mocks.execa.mockImplementation(async (_command, args) => {
+      const svnArgs = args as string[];
+      if (svnArgs[0] === "status" && svnArgs.includes("tags/1.2.3")) {
+        return { exitCode: 0, failed: false, stdout: "A  +    tags/1.2.3\n", stderr: "" };
+      }
+      return { exitCode: 0, failed: false, stdout: "", stderr: "" };
+    });
+
+    await release(svnDir, { verify: false, yes: true });
+
+    const svnCalls = mocks.execa.mock.calls.map(([, args]) => args as string[]);
+    const revertIndex = svnCalls.findIndex((args) => args[0] === "revert" && args.includes("tags/1.2.3"));
+    const copyIndex = svnCalls.findIndex(
+      (args) => args[0] === "copy" && args[1] === "trunk" && args[2] === "tags/1.2.3"
+    );
+    expect(revertIndex).toBeGreaterThanOrEqual(0);
+    expect(copyIndex).toBeGreaterThan(revertIndex);
+  });
+
+  it("rejects a release when the tag directory is already committed in SVN", async () => {
+    const svnDir = path.join(await mkdtemp(path.join(tmpdir(), "pressship-svn-release-")), "example-plugin");
+    await mkdir(path.join(svnDir, ".svn"), { recursive: true });
+    const trunkDir = path.join(svnDir, "trunk");
+    await mkdir(trunkDir, { recursive: true });
+    await writeSamplePluginFiles(trunkDir);
+    await mkdir(path.join(svnDir, "tags", "1.2.3"), { recursive: true });
+
+    mocks.execa.mockImplementation(async (_command, args) => {
+      const svnArgs = args as string[];
+      if (svnArgs[0] === "status" && svnArgs.includes("tags/1.2.3")) {
+        return { exitCode: 0, failed: false, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, failed: false, stdout: "", stderr: "" };
+    });
+
+    await expect(release(svnDir, { verify: false, yes: true })).rejects.toThrow("No version change detected");
+  });
 });
 
 async function samplePlugin(): Promise<string> {
